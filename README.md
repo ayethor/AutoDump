@@ -16,10 +16,3 @@
 1. Скопировать `plugins/AutoDump.py` в папку `plugins/` вашего FunPayCardinal.
 2. Перезапустить бота (`/restart`).
 3. Открыть `/autodump` в Telegram, добавить категорию или лоты, задать минимальную цену и потолок. По умолчанию включен тестовый режим.
-
-## Проверка на заглушках
-
-```bash
-python -m py_compile plugins/AutoDump.py
-python tests/test_autodump_stub.py
-```
