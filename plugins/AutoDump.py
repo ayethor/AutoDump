@@ -39,7 +39,6 @@ DESCRIPTION = "Автодемпинг цен ниже конкурентов. /a
 CREDITS = "AutoDump"
 UUID = "b9df5992-e652-4f04-a1cb-298010fa325d"
 SETTINGS_PAGE = True
-BIND_TO_DELETE = None
 
 logger = logging.getLogger("FPC.AutoDump")
 _P = "ADMP"
@@ -358,7 +357,7 @@ _TC_ITEM_RE = re.compile(
 
 def _strip_tags(s: str) -> str:
     s = re.sub(r"<[^>]+>", " ", s or "")
-    s = s.replace("&nbsp;", " ").replace("&", "&").replace("<", "<").replace(">", ">")
+    s = html_mod.unescape(s).replace("\xa0", " ")
     return " ".join(s.split())
 
 
@@ -1520,7 +1519,7 @@ _DECISION_TEXT = {
 }
 
 
-def _check_report_text(rep: dict, max_changes: Optional[int] = None) -> str:
+def _check_report_text(rep: dict) -> str:
     cfg = rep.get("params") or {}
     kind = rep.get("kind")
     kind_name = {"stars": "Telegram Stars", "steam": "Steam аккаунты"}.get(kind, "Категория")
@@ -1583,7 +1582,9 @@ def _check_report_text(rep: dict, max_changes: Optional[int] = None) -> str:
                 f"   ↳ {_esc(r['reason'])}"
             )
         if rep.get("rejected_cut"):
-            lines.append(f"<i>... и ещё {rep['rejected_cut']} отсеянных (в файле отчёта)</i>")
+            lines.append(
+                f"<i>... и ещё {rep['rejected_cut']} отсеянных (25 самых дешёвых сохранены в файле отчёта)</i>"
+            )
 
     ch = rep.get("chosen")
     if ch:
@@ -2471,7 +2472,7 @@ def _dispatch(call: CallbackQuery) -> None:
                 "step": "Шаг демпинга (например 1):",
                 "qty": "Количество звёзд в условном лоте (например 50):",
                 "region": "Регион (например Турция, Россия, Украина):",
-                "keywords": "Стоп-сла для конкурентов через запятую:",
+                "keywords": "Стоп-слова для конкурентов через запятую:",
                 "match_words": "Обязательные слова в описании конкурентов через запятую:",
             }
             if key in prompts:
@@ -2943,7 +2944,6 @@ def init_commands(cardinal: "Cardinal", *_):
             logger.error(f"[{_P}] input", exc_info=True)
 
     tg.msg_handler(open_menu, commands=["autodump"])
-    tg.msg_handler(cmd_diag, commands=["admp_diag"])
     cardinal.add_telegram_commands(
         UUID, [("autodump", "меню демпинга цен AutoDump", True)]
     )
@@ -2962,55 +2962,6 @@ def init_commands(cardinal: "Cardinal", *_):
         .startswith(f"{_P}:"),
     )
     logger.info(f"[{_P}] v{VERSION} инициализирован")
-
-
-def _diag_run(c: "Cardinal") -> None:
-    """Замеряет каждый шаг цикла по всем целям и шлет отчет в Telegram."""
-    lines = ["🛠 <b>Диагностика AutoDump</b>"]
-
-    def timed(label: str, fn) -> None:
-        t0 = time.time()
-        try:
-            res = fn()
-            lines.append(f"✅ {label}: {time.time() - t0:.1f} с · {res}")
-        except Exception as ex:
-            lines.append(f"❌ {label}: {time.time() - t0:.1f} с · {type(ex).__name__}: {str(ex)[:120]}")
-
-    with _lock:
-        targets = json.loads(json.dumps(SETTINGS.get("targets") or []))
-    lines.append(f"Целей: {len(targets)}")
-    for t in targets:
-        if not isinstance(t, dict):
-            continue
-        tid = str(t.get("id") or "?")
-        lines.append(f"— цель #{tid} ({t.get('type')}) активна={t.get('active', True)} мин={t.get('min_price')}")
-
-        if t.get("type") == "category":
-            sid = int(t.get("subcat_id") or 0)
-            if not sid:
-                continue
-            timed(f"  лоты категории {sid}", lambda: f"{len(_lots_in_subcat_fresh(c, sid))} шт")
-            timed(f"  витрина {sid}", lambda: f"{len(_fetch_competitors(c, sid, use_cache=False) or [])} шт")
-        else:
-            for lid in [int(x) for x in (t.get("lot_ids") or [])]:
-                timed(f"  поля лота {lid}", lambda: (
-                    lambda f: f"цена={getattr(f, 'price', None)} active={getattr(f, 'active', None)}"
-                )(c.account.get_lot_fields(lid)))
-                batches = _collect_target_batches(c, t)
-                for sc_id, lots in batches:
-                    timed(f"  лоты категории {sc_id}", lambda: f"{len(lots)} шт")
-                    timed(f"  витрина {sc_id}", lambda: f"{len(_fetch_competitors(c, sc_id, use_cache=False) or [])} шт")
-
-    lines.append(f"Кулдаун: {max(0, int(_cooldown_until - time.time()))} с")
-    lines.append(f"Лимит/час использован: {_changes_last_hour()}")
-    _notify("\n".join(lines)[:4000])
-
-
-def cmd_diag(m: Message):
-    if not _auth(m.from_user):
-        return
-    threading.Thread(target=_diag_run, args=(_cardinal,), daemon=True, name="AutoDump-diag").start()
-    _cardinal.telegram.bot.reply_to(m, "Замеряю, это займет до минуты...")
 
 
 def on_post_start(c: "Cardinal", *_):
