@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     from cardinal import Cardinal
 
 NAME = "AutoDump"
-VERSION = "1.1.0"
+VERSION = "1.3.0"
 DESCRIPTION = "Автодемпинг цен ниже конкурентов. /autodump"
 CREDITS = "AutoDump"
 UUID = "b9df5992-e652-4f04-a1cb-298010fa325d"
@@ -342,47 +342,75 @@ def _ts_str(ts: float) -> str:
 
 
 # Парсинг таблицы конкурентов FunPay (a.tc-item)
+# Атрибуты строки задают фильтры витрины: data-f-type, data-f-region,
+# data-f-quantity, data-f-method, data-auto, data-online
+
+_NUM_CYR: dict[int, str] = {}
+
+
+# Regex-парсер витрины: быстрее BeautifulSoup на страницах в 5 МБ,
+# где у каждого из тысяч лотов своё поддерево.
+_TC_ITEM_RE = re.compile(
+    r'<a\s+[^>]*href="([^"]+)"[^>]*class="[^"]*tc-item([^"]*)"([^>]*)>(.*?)</a>',
+    re.S | re.I,
+)
+
+
+def _strip_tags(s: str) -> str:
+    s = re.sub(r"<[^>]+>", " ", s or "")
+    s = s.replace("&nbsp;", " ").replace("&", "&").replace("<", "<").replace(">", ">")
+    return " ".join(s.split())
+
+
+def _parse_attr_str(attr_str: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for m in re.finditer(r'([\w-]+)\s*=\s*"([^"]*)"', attr_str or ""):
+        out[m.group(1)] = m.group(2)
+    return out
+
 
 def _parse_competitors(page_html: str) -> list[dict]:
-    soup = BeautifulSoup(page_html or "", "lxml")
     out: list[dict] = []
-    for item in soup.select("a.tc-item"):
-        price_el = item.select_one(".tc-price")
+    if not page_html:
+        return out
+    for m in _TC_ITEM_RE.finditer(page_html):
+        href, cls_mid, attrs_str, block = m.group(1), m.group(2), m.group(3), m.group(4)
+        attrs = _parse_attr_str(attrs_str)
+
+        pm = re.search(r'class="tc-price"[^>]*data-s="([\d.]+)"', block)
         price: Optional[float] = None
-        if price_el is not None:
-            raw = price_el.get("data-s")
-            try:
-                price = float(raw) if raw is not None else None
-            except (TypeError, ValueError):
-                price = None
-            if price is None:
-                price = _parse_num(price_el.get_text(" ", strip=True))
+        if pm:
+            price = _parse_num(pm.group(1))
+        if price is None:
+            pm2 = re.search(r'class="tc-price"[^>]*>(.*?)</div>', block, re.S)
+            if pm2:
+                price = _parse_num(_strip_tags(pm2.group(1)))
         if price is None or price <= 0:
             continue
 
-        seller_el = item.select_one(".media-user-name")
-        seller = seller_el.get_text(strip=True) if seller_el else ""
+        sm = re.search(r'class="media-user-name"[^>]*>\s*([^<]+?)\s*</div>', block)
+        seller = sm.group(1) if sm else ""
 
         seller_id: Optional[int] = None
-        av_el = item.select_one(".avatar-photo")
-        if av_el is not None:
-            href = av_el.get("data-href") or ""
-            sm = re.search(r"/users/(\d+)/", href)
-            if sm:
-                seller_id = int(sm.group(1))
+        am = re.search(r'data-href="[^"]*?/users/(\d+)/', block)
+        if am:
+            seller_id = int(am.group(1))
 
-        desc_el = item.select_one(".tc-desc-text")
-        desc = desc_el.get_text(strip=True) if desc_el else ""
+        dm = re.search(r'class="tc-desc-text"[^>]*>(.*?)</div>', block, re.S)
+        desc = _strip_tags(dm.group(1)) if dm else ""
 
-        srv_el = item.select_one(".tc-server") or item.select_one(".tc-server-inside")
-        server = srv_el.get_text(strip=True) if srv_el else ""
+        srv_m = re.search(r'class="tc-server(?:-inside)?"[^>]*>\s*([^<]+?)\s*</div>', block)
+        server = srv_m.group(1) if srv_m else ""
 
-        online = item.get("data-online") == "1"
-        if not online and item.select_one(".media-user.online"):
-            online = True
+        online = attrs.get("data-online") == "1" or "media-user online" in block
+        auto = attrs.get("data-auto") == "1" or "auto-dlv-icon" in block
 
-        m = re.search(r"[?&]id=(\d+)", item.get("href") or "")
-        offer_id = int(m.group(1)) if m else 0
+        oid = re.search(r"[?&]id=(\d+)", href)
+        offer_id = int(oid.group(1)) if oid else 0
+
+        f_attrs = {
+            k[len("data-f-"):]: v for k, v in attrs.items() if k.startswith("data-f-")
+        }
         out.append(
             {
                 "price": price,
@@ -391,10 +419,189 @@ def _parse_competitors(page_html: str) -> list[dict]:
                 "desc": desc,
                 "server": server,
                 "online": online,
+                "auto": auto,
+                "f": f_attrs,
                 "offer_id": offer_id,
             }
         )
     return out
+
+
+def _norm_text(s: str) -> str:
+    t = (s or "").lower().replace("ё", "е")
+    return " ".join(t.split())
+
+
+def _extract_stars_qty(desc: str) -> Optional[float]:
+    """Достает количество звезд из описания вида «100 звёзд» / «50 stars»."""
+    m = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:зв[её]зд|звезд|stars?)", desc or "", re.I)
+    if m:
+        try:
+            return float(m.group(1).replace(",", "."))
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_num_loose(text: Any, default: Optional[float] = None) -> Optional[float]:
+    """Достает первое число из произвольного текста: «150 руб», «50 звёзд»."""
+    m = re.search(r"-?\d+(?:[.,]\d+)?", str(text or "").replace("\xa0", " "))
+    if not m:
+        return default
+    try:
+        return float(m.group(0).replace(",", "."))
+    except ValueError:
+        return default
+
+
+def _round_up100(v: float) -> float:
+    """Округление вверх до сотых: пакет 50 звезд не покроется ценой за 13."""
+    from math import ceil
+    return ceil(v * 100.0) / 100.0
+
+
+# ─── Проверка: вспомогательный разбор характеристик лота ──────
+
+def _stars_qty_from_attrs(f_attrs: dict, desc: str) -> tuple[Optional[float], str]:
+    """
+    Достает количество звезд из атрибутов витрины и описания.
+    Возвращает (количество, источник) или (None, "не указано").
+    """
+    raw = f_attrs.get("quantity") or ""
+    d = desc or ""
+    # «Другое количество» = продавец продает произвольный объем, нормализовать нельзя
+    if "другое количество" in raw.lower() or "different amount" in raw.lower():
+        return None, "«другое количество» в фильтре витрины"
+    if "другое количество" in d.lower() or "different amount" in d.lower():
+        return None, "«другое количество» в описании"
+    if raw:
+        q = _extract_stars_qty(raw)
+        if q is not None:
+            return q, "фильтр витрины"
+        q = _parse_num(raw.split()[0] if raw.split() else "")
+        if q is not None and q > 0:
+            return q, "фильтр витрины"
+    q = _extract_stars_qty(desc)
+    if q is not None:
+        return q, "описание лота"
+    return None, "не указано"
+
+
+def _stars_method(f_attrs: dict, desc: str) -> str:
+    m = (f_attrs.get("method") or "").strip().lower()
+    if m:
+        return m
+    d = (desc or "").lower()
+    if "по username" in d or "by username" in d:
+        return "по username"
+    if "подарком" in d or "as a gift" in d:
+        return "подарком"
+    if "заход" in d or "logging" in d:
+        return "с заходом на аккаунт"
+    return ""
+
+
+def _steam_deal_type(f_attrs: dict, desc: str) -> str:
+    t = (f_attrs.get("type") or "").strip().lower()
+    if t:
+        return t
+    d = (desc or "").lower()
+    if "аренда" in d or "rent" in d:
+        return "аренда"
+    if "продажа" in d or "sale" in d or "аккаунт" in d:
+        return "продажа"
+    return ""
+
+
+def _steam_region(f_attrs: dict, desc: str) -> str:
+    r = (f_attrs.get("region") or "").strip().lower()
+    if r:
+        return r
+    return ""
+
+
+_STEAM_REGIONS = (
+    "аргентина", "болгария", "венгрия", "вьетнам", "германия", "индонезия",
+    "испания", "казахстан", "китай", "польша", "россия", "румыния",
+    "словакия", "сша", "турция", "украина", "франция", "чехия", "эстония", "другой",
+)
+
+
+def _steam_region_from_desc(desc: str) -> str:
+    d = (desc or "").lower()
+    for r in _STEAM_REGIONS:
+        if r in d:
+            return r
+    return ""
+
+
+def _steam_level_from_desc(desc: str) -> Optional[float]:
+    d = desc or ""
+    m = re.search(r"(?:лвл|lvl|level|уровень)\D{0,5}(\d{1,3})", d, re.I)
+    if m:
+        return float(m.group(1))
+    return None
+
+
+def _steam_rent_days_from_desc(desc: str) -> Optional[float]:
+    """Срок аренды в сутках: 1 час → 1/24, 7 дней → 7, 1 месяц → 30."""
+    d = (desc or "").lower()
+    m = re.search(r"(\d+(?:[.,]\d+)?)\s*(час|часа|часов|ч\\.|день|дня|дней|сутки|недел|месяц|month|week|day|hour|h|d|w)", d)
+    if not m:
+        if re.search(r"\bаренда\b", d) and re.search(r"навсегда|вечн|forever", d):
+            return 0.0
+        return None
+    n = float(m.group(1).replace(",", "."))
+    unit = m.group(2)
+    if unit.startswith(("час", "ч.", "h")):
+        return n / 24.0
+    if unit.startswith(("день", "сутки", "day", "d")):
+        return n
+    if unit.startswith(("недел", "week", "w")):
+        return n * 7.0
+    if unit.startswith(("месяц", "month")):
+        return n * 30.0
+    return None
+
+
+_RENT_UNIT_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(час|часа|часов|день|дня|дней|сутки|недел|месяц)", re.I)
+
+
+def _parse_rent_days(text: str) -> Optional[float]:
+    t = text or ""
+    if re.fullmatch(r"\s*\d+(?:[.,]\d+)?\s*", t):
+        try:
+            return float(t.replace(",", "."))  # трактуем как сутки
+        except ValueError:
+            return None
+    m = _RENT_UNIT_RE.search(t)
+    if not m:
+        return None
+    n = float(m.group(1).replace(",", "."))
+    unit = m.group(2).lower()
+    if unit.startswith(("час",)):
+        return n / 24.0
+    if unit.startswith(("день", "сутки")):
+        return n
+    if unit.startswith("недел"):
+        return n * 7.0
+    if unit.startswith("месяц"):
+        return n * 30.0
+    return None
+
+
+def _fmt_days(days: float) -> str:
+    if days is None:
+        return "-"
+    if abs(days) < 1e-9:
+        return "0 (вечная)"
+    if abs(days - round(days)) < 1e-9:
+        d = int(round(days))
+        return f"{d} дн." if d != 1 else "1 день"
+    hours = days * 24
+    if abs(hours - round(hours)) < 1e-6:
+        return f"{int(hours)} ч."
+    return f"{days:.2f} дн."
 
 
 def _filter_competitors(
@@ -497,8 +704,25 @@ def _get_profile(c: "Cardinal"):
         return None
 
 
+def _fast_request(c: "Cardinal") -> tuple[float, bool, Any, Any]:
+    """(old_timeout, old_429_wait, account, restore_fn) - быстрые таймаут и 429."""
+    old_timeout = getattr(c.account, "requests_timeout", 10)
+    old_429 = getattr(c.account, "wait_on_429", True)
+    try:
+        c.account.requests_timeout = max(float(old_timeout or 10), 30.0)
+        c.account.wait_on_429 = False
+    except Exception:
+        pass
+    restore = lambda: (
+        setattr(c.account, "requests_timeout", old_timeout),
+        setattr(c.account, "wait_on_429", old_429),
+    )
+    return old_timeout, old_429, None, restore
+
+
 def _lots_in_subcat_fresh(c: "Cardinal", subcat_id: int) -> list:
     """Свежие лоты категории одним запросом. Запасной вариант - кэш профиля."""
+    _t, _r, _x, restore = _fast_request(c)
     try:
         lots = list(c.account.get_my_subcategory_lots(subcat_id))
         if lots is not None:
@@ -507,6 +731,11 @@ def _lots_in_subcat_fresh(c: "Cardinal", subcat_id: int) -> list:
         if _is_rate_or_block_err(ex):
             raise
         logger.debug(f"[{_P}] get_my_subcategory_lots {subcat_id}", exc_info=True)
+    finally:
+        try:
+            restore()
+        except Exception:
+            pass
 
     prof = _get_profile(c)
     if prof:
@@ -545,6 +774,17 @@ def _lot_fields_safe(c: "Cardinal", lot_id: int) -> tuple[Any, Optional[Exceptio
 
 def _set_price(c: "Cardinal", lot_id: int, new_price: float) -> tuple[bool, Optional[float], bool]:
     """Сохраняет цену и проверяет перечитыванием."""
+    _t, _r, _x, restore = _fast_request(c)
+    try:
+        return _set_price_inner(c, lot_id, new_price)
+    finally:
+        try:
+            restore()
+        except Exception:
+            pass
+
+
+def _set_price_inner(c: "Cardinal", lot_id: int, new_price: float) -> tuple[bool, Optional[float], bool]:
     fields, err, is_missing = _lot_fields_safe(c, lot_id)
     if err is not None or fields is None:
         if not is_missing:
@@ -579,37 +819,85 @@ def _set_price(c: "Cardinal", lot_id: int, new_price: float) -> tuple[bool, Opti
     return False, old, False
 
 
-def _fetch_competitors(c: "Cardinal", subcat_id: int) -> Optional[list[dict]]:
-    try:
-        resp = c.account.method(
-            "get",
-            f"lots/{subcat_id}/",
-            {"accept": "*/*"},
-            {},
-            raise_not_200=False,
-        )
-    except Exception as ex:
-        if _is_rate_or_block_err(ex):
-            _trigger_cooldown(int(getattr(ex, "status_code", 429)))
-        else:
-            logger.error(f"[{_P}] fetch lots/{subcat_id}/: {ex}")
-        return None
-    status = getattr(resp, "status_code", 200)
-    if status and int(status) in (429, 403, 503):
-        _trigger_cooldown(int(status))
-        return None
-    if status and int(status) >= 400:
-        logger.warning(f"[{_P}] lots/{subcat_id}/ HTTP {status}")
-        return None
-    page = getattr(resp, "text", None)
-    if page is None:
-        content = getattr(resp, "content", None)
-        page = (
-            content.decode("utf-8", errors="replace")
-            if isinstance(content, (bytes, bytearray))
-            else str(resp or "")
-        )
-    return _parse_competitors(page)
+# Кэш витрины по подкатегориям: subcat_id -> (ts, items)
+_table_cache: dict[int, tuple[float, list[dict]]] = {}
+_TABLE_TTL = 120.0
+
+
+def _fetch_competitors(c: "Cardinal", subcat_id: int, use_cache: bool = True) -> Optional[list[dict]]:
+    """
+    Тянет витрину категории. Страницы до 5 МБ, штатный таймаут 10 с мал,
+    поэтому на время запроса поднимаем его, отключаем внутренние повторы
+   FunPayAPI по 429 (их до 10 штук с бэкоффом) и ведем свои с паузой.
+    """
+    if use_cache:
+        hit = _table_cache.get(subcat_id)
+        if hit and time.time() - hit[0] < _TABLE_TTL:
+            return hit[1]
+
+    path = f"lots/{subcat_id}/"
+    last_err: Optional[Exception] = None
+    old_timeout = getattr(c.account, "requests_timeout", 10)
+    old_429 = getattr(c.account, "wait_on_429", True)
+    for attempt in range(3):
+        try:
+            c.account.requests_timeout = max(float(old_timeout or 10), 30.0)
+            c.account.wait_on_429 = False
+        except Exception:
+            pass
+        try:
+            resp = c.account.method("get", path, {"accept": "*/*"}, {}, raise_not_200=False)
+        except Exception as ex:
+            last_err = ex
+            if _is_rate_or_block_err(ex):
+                _trigger_cooldown(int(getattr(ex, "status_code", 429)))
+                break
+            logger.warning(f"[{_P}] fetch {path} попытка {attempt + 1}: {ex}")
+            time.sleep(2.0 * (attempt + 1))
+            continue
+        finally:
+            try:
+                c.account.requests_timeout = old_timeout
+                c.account.wait_on_429 = old_429
+            except Exception:
+                pass
+
+        status = getattr(resp, "status_code", 200)
+        if status and int(status) in (429, 403, 503):
+            _trigger_cooldown(int(status))
+            return None
+        if status and int(status) >= 400:
+            logger.warning(f"[{_P}] {path} HTTP {status}")
+            return None
+        page = getattr(resp, "text", None)
+        if page is None:
+            content = getattr(resp, "content", None)
+            page = (
+                content.decode("utf-8", errors="replace")
+                if isinstance(content, (bytes, bytearray))
+                else str(resp or "")
+            )
+        items = _parse_competitors(page)
+        if items:
+            _table_cache[subcat_id] = (time.time(), items)
+            return items
+        # Пустая выдача. Если это не авторизованная страница и нет лотов,
+        # скорее всего FunPay отдал форму входа (протухшая сессия).
+        title_m = re.search(r"<title>([^<]*)</title>", page, re.I)
+        title = (title_m.group(1) if title_m else "").lower()
+        if "user-link-name" not in page and re.search(
+            r"вход|войти|log ?in|sign ?in", title
+        ):
+            logger.warning(f"[{_P}] {path} отдал страницу входа, нужен логин")
+            _notify(
+                f"⚠️ AutoDump: FunPay требует повторный вход (страница логина вместо "
+                f"категории #{subcat_id}). Обновите golden_key."
+            )
+            return None
+        return items
+
+    logger.error(f"[{_P}] fetch {path} не удался: {last_err}")
+    return None
 
 
 # Лимиты и статистика
@@ -981,6 +1269,438 @@ def _run_cycle_safe(c: "Cardinal") -> None:
             _notify("❌ AutoDump: ошибка цикла, подробности в логе")
 
 
+# ─── Проверка условного лота (🩺) ──────────────────────────────
+# Только чтение: ничего не создает и не пишет на FunPay.
+
+CHK_DEFAULT: dict[str, Any] = {
+    "subcat_id": None,
+    "desc": "",
+    "showcase_price": None,
+    "edit_price": None,
+    "min_price": None,
+    "ceiling": None,
+    "step": 1.0,
+    "online_only": False,
+    "auto_only": False,
+    # Stars
+    "qty": None,
+    "method": "",
+    # Steam
+    "deal_type": "",
+    "region": "",
+    "level_min": None,
+    "level_max": None,
+    "rent_days": None,
+    # общие фильтры
+    "keywords": [],
+    "match_words": [],
+}
+
+# user_id -> параметры проверки
+_checks: dict[int, dict] = {}
+
+
+def _check_get(user_id: int) -> dict:
+    if user_id not in _checks:
+        _checks[user_id] = json.loads(json.dumps(CHK_DEFAULT))
+    return _checks[user_id]
+
+
+def _chk_state(user_id: int, key: str) -> str:
+    return f"{_P}:chk:{key}"
+
+
+def _subcat_kind(subcat_id: int) -> str:
+    """stars / steam / other - по ID или эвристике."""
+    if subcat_id == 2418:
+        return "stars"
+    if subcat_id == 89:
+        return "steam"
+    return "other"
+
+
+def _check_filter_one(
+    it: dict,
+    cfg: dict,
+    kind: str,
+) -> tuple[bool, str]:
+    """
+    Проверяет одно предложение конкурента под параметры условного лота.
+    Возвращает (годен, причина_отсева).
+    """
+    desc = it.get("desc") or ""
+    f_attrs = it.get("f") or {}
+
+    if kind == "stars":
+        qty, src = _stars_qty_from_attrs(f_attrs, desc)
+        need_qty = cfg.get("qty")
+        if qty is None:
+            return False, f"количество звезд не определено ({src})"
+        if need_qty is not None and abs(qty - need_qty) > 1e-6:
+            if qty > need_qty:
+                return False, f"пакет {_fmt_price(qty)} звёзд: для покупки {_fmt_price(need_qty)} не подходит (нет дробной продажи по той же цене)"
+            return False, f"в лоте только {_fmt_price(qty)} звёзд, меньше нужных {_fmt_price(need_qty)}"
+        m = cfg.get("method")
+        it_m = _stars_method(f_attrs, desc)
+        if m and it_m and _norm_text(it_m) != _norm_text(m):
+            return False, f"способ получения «{it_m}» ≠ «{m}»"
+        if m and not it_m:
+            return False, "способ получения не указан"
+    elif kind == "steam":
+        dt = cfg.get("deal_type")
+        it_dt = _steam_deal_type(f_attrs, desc)
+        if dt and it_dt and dt.lower() != it_dt.lower():
+            return False, f"тип сделки «{it_dt}» ≠ «{dt}»"
+        if dt and not it_dt:
+            return False, "тип сделки не определен"
+        reg = cfg.get("region")
+        it_reg = _steam_region(f_attrs, desc) or _steam_region_from_desc(desc)
+        if reg and _norm_text(reg) != _norm_text(it_reg):
+            if not it_reg:
+                return False, "регион не указан"
+            return False, f"регион «{it_reg}» ≠ «{reg}»"
+        lmin, lmax = cfg.get("level_min"), cfg.get("level_max")
+        if lmin is not None or lmax is not None:
+            lvl = _steam_level_from_desc(desc)
+            if lvl is None:
+                return False, "уровень аккаунта не указан"
+            if lmin is not None and lvl < lmin:
+                return False, f"уровень {int(lvl)} < {int(lmin)}"
+            if lmax is not None and lvl > lmax:
+                return False, f"уровень {int(lvl)} > {int(lmax)}"
+        rent = cfg.get("rent_days")
+        if rent is not None and dt and dt.lower() == "аренда":
+            it_rent = _steam_rent_days_from_desc(desc)
+            if it_rent is None:
+                return False, "срок аренды не указан"
+            if abs(it_rent - rent) > 0.01:
+                return False, f"срок аренды {_fmt_days(it_rent)} ≠ {_fmt_days(rent)}"
+        if cfg.get("auto_only") and not it.get("auto"):
+            return False, "нет автовыдачи"
+
+    # общие фильтры
+    if cfg.get("online_only") and not it.get("online"):
+        return False, "продавец офлайн"
+    kws = [k.lower() for k in (cfg.get("keywords") or [])]
+    if kws and any(k in desc.lower() for k in kws):
+        hit = next(k for k in kws if k in desc.lower())
+        return False, f"стоп-слово «{hit}»"
+    mws = [k.lower() for k in (cfg.get("match_words") or [])]
+    if mws and not any(k in desc.lower() for k in mws):
+        return False, "нет обязательных слов"
+    return True, ""
+
+
+def _run_check(c: "Cardinal", cfg: dict) -> dict:
+    """Читает реальные предложения FunPay и считает решение для условного лота."""
+    _ensure_loaded()
+    subcat_id = int(cfg.get("subcat_id") or 0)
+    rep: dict[str, Any] = {
+        "ts": time.time(),
+        "subcat_id": subcat_id,
+        "kind": _subcat_kind(subcat_id),
+        "params": cfg,
+        "found": 0,
+        "passed": 0,
+        "rejected": [],
+        "decision": None,
+        "error": None,
+    }
+    if not subcat_id:
+        rep["error"] = "не выбрана подкатегория"
+        return rep
+
+    table = _fetch_competitors(c, subcat_id, use_cache=False)
+    if table is None:
+        rep["error"] = "не удалось получить таблицу категории (ошибка сети / блокировка)"
+        return rep
+    rep["found"] = len(table)
+
+    kind = rep["kind"]
+    passed: list[dict] = []
+    for it in table:
+        good, reason = _check_filter_one(it, cfg, kind)
+        if good:
+            passed.append(it)
+        else:
+            rep["rejected"].append(
+                {
+                    "offer_id": it.get("offer_id"),
+                    "seller": it.get("seller"),
+                    "price": it.get("price"),
+                    "desc": (it.get("desc") or "")[:120],
+                    "reason": reason,
+                }
+            )
+    rep["passed"] = len(passed)
+    # в отчет оставляем до 25 отсеянных, самые дешевые первыми
+    rep["rejected"].sort(key=lambda r: (r.get("price") or 1e18))
+    rep["rejected_cut"] = max(0, len(rep["rejected"]) - 25)
+    rep["rejected"] = rep["rejected"][:25]
+
+    if not passed:
+        rep["decision"] = {"action": "hold", "reason": "не осталось конкурентов под фильтры, менять цену нельзя"}
+        return rep
+
+    cheapest = _cheapest([{"price": p["price"]} for p in passed])
+    winner = min(passed, key=lambda p: p["price"])
+    rep["chosen"] = {
+        "offer_id": winner.get("offer_id"),
+        "seller": winner.get("seller"),
+        "price": winner.get("price"),
+        "desc": (winner.get("desc") or "")[:160],
+        "online": winner.get("online"),
+        "auto": winner.get("auto"),
+        "link": f"https://funpay.com/lots/offer?id={winner.get('offer_id')}" if winner.get("offer_id") else None,
+    }
+    if kind == "stars":
+        qty, src = _stars_qty_from_attrs(winner.get("f") or {}, winner.get("desc") or "")
+        rep["chosen"]["qty"] = qty
+        rep["chosen"]["qty_src"] = src
+        rep["chosen"]["per_star"] = (winner["price"] / qty) if qty else None
+
+    # Решение по ценам. Витрина конкурента → база через комиссию условного лота.
+    showcase = cfg.get("showcase_price")
+    edit = cfg.get("edit_price")
+    ratio = 1.0
+    if showcase and edit and edit > 0:
+        ratio = float(showcase) / float(edit)
+        if not (0.85 <= ratio <= 1.50):
+            ratio = 1.0
+    market_edit = float(cheapest) / ratio
+    desired_edit = market_edit - float(cfg.get("step", 1.0) or 0.0)
+    floor = max(float(cfg.get("min_price") or 0.0001), 0.0001)
+    ceiling = cfg.get("ceiling")
+    if ceiling is not None:
+        desired_edit = min(desired_edit, float(ceiling))
+    desired_edit = max(desired_edit, floor)
+    desired_edit = _round_price(desired_edit)
+    desired_showcase = _round_price(desired_edit * ratio)
+
+    cur_edit = edit
+    if cur_edit is None:
+        rep["decision"] = {"action": "hold", "reason": "не задана цена в форме редактирования"}
+        return rep
+
+    # Защита от резкого обвала за один проход, как в боевом режиме
+    max_drop = float(SETTINGS.get("max_drop_pct", 35.0) or 0.0)
+    if abs(desired_edit - cur_edit) < 0.0001:
+        action = "hold"
+        reason = f"цена оптимальна: конкурент {_fmt_price(cheapest)} (витрина) → цель {_fmt_price(desired_edit)} = текущая"
+    elif desired_edit < cur_edit and max_drop > 0 and (cur_edit - desired_edit) / cur_edit * 100.0 > max_drop:
+        action = "hold"
+        reason = (
+            f"снижение до {_fmt_price(desired_edit)} это {((cur_edit - desired_edit) / cur_edit * 100):.0f}% "
+            f"за проход, лимит {int(max_drop)}%: заблокировано (защита от фейк-лотов приманок)"
+        )
+    elif desired_edit < cur_edit:
+        action = "dump"
+        reason = f"конкурент {_fmt_price(cheapest)} на витрине, шаг {_fmt_price(cfg.get('step'))}: снизить"
+    else:
+        action = "restore"
+        reason = f"конкурент {_fmt_price(cheapest)} выше цели {_fmt_price(desired_edit)}: поднять обратно" + (
+            " (до потолка)" if ceiling is not None and desired_edit >= ceiling - 1e-6 else ""
+        )
+    rep["decision"] = {
+        "action": action,
+        "reason": reason,
+        "current_edit": cur_edit,
+        "target_edit": desired_edit,
+        "target_showcase": desired_showcase,
+        "ratio": ratio,
+        "cheapest_showcase": cheapest,
+    }
+    return rep
+
+
+_DECISION_TEXT = {
+    "dump": "📉 Снизил бы цену",
+    "restore": "📈 Поднял бы цену",
+    "hold": "⏸ Оставил бы как есть",
+}
+
+
+def _check_report_text(rep: dict, max_changes: Optional[int] = None) -> str:
+    cfg = rep.get("params") or {}
+    kind = rep.get("kind")
+    kind_name = {"stars": "Telegram Stars", "steam": "Steam аккаунты"}.get(kind, "Категория")
+    lines = [f"🩺 <b>Проверка: {kind_name} #{rep['subcat_id']}</b>\n"]
+    if rep.get("error"):
+        lines.append(f"❌ {_esc(rep['error'])}")
+        return "\n".join(lines)
+
+    lines.append("<b>Параметры условного лота:</b>")
+    if cfg.get("desc"):
+        lines.append(f"- Описание: <code>{_esc(cfg['desc'][:120])}</code>")
+    lines.append(f"- Цена на витрине: <b>{_fmt_price(cfg.get('showcase_price'))}</b>")
+    lines.append(f"- Цена в форме: <b>{_fmt_price(cfg.get('edit_price'))}</b>")
+    lines.append(f"- Мин: <b>{_fmt_price(cfg.get('min_price'))}</b>, потолок: <b>{_fmt_price(cfg.get('ceiling'))}</b>, шаг: <b>{_fmt_price(cfg.get('step'))}</b>")
+    fl = []
+    if cfg.get("online_only"):
+        fl.append("онлайн")
+    if cfg.get("auto_only"):
+        fl.append("автовыдача")
+    if kind == "stars":
+        if cfg.get("qty"):
+            fl.append(f"{_fmt_price(cfg['qty'])} звёзд")
+        if cfg.get("method"):
+            fl.append(cfg["method"])
+    if kind == "steam":
+        if cfg.get("deal_type"):
+            fl.append(cfg["deal_type"])
+        if cfg.get("region"):
+            fl.append(cfg["region"])
+        if cfg.get("level_min") is not None or cfg.get("level_max") is not None:
+            lmin = cfg.get("level_min")
+            lmax = cfg.get("level_max")
+            lv = f"уровень {int(lmin) if lmin is not None else '?'}..{int(lmax) if lmax is not None else '?'}"
+            fl.append(lv)
+        if cfg.get("rent_days") is not None:
+            fl.append(f"срок {_fmt_days(cfg['rent_days'])}")
+    if cfg.get("keywords"):
+        fl.append("стоп-слова: " + ", ".join(cfg["keywords"][:5]))
+    if cfg.get("match_words"):
+        fl.append("обязат.: " + ", ".join(cfg["match_words"][:5]))
+    lines.append(f"- Фильтры: {_esc(', '.join(fl) or 'нет')}")
+
+    lines.append(
+        f"\n<b>Разбор таблицы:</b> найдено {rep['found']}, "
+        f"прошло фильтры {rep['passed']}, отсеяно {rep['found'] - rep['passed']}"
+    )
+
+    # примеры отсеянных дешёвых предложений
+    rej = [r for r in (rep.get("rejected") or []) if r.get("price")]
+    cheaper_first = sorted(
+        [r for r in rej if (rep.get("chosen") or {}).get("price") and r["price"] < rep["chosen"]["price"]],
+        key=lambda r: r["price"],
+    )
+    if cheaper_first:
+        lines.append("\n<b>Отсеяно (дешевле выбранного):</b>")
+        for r in cheaper_first[:5]:
+            lines.append(
+                f"• {_fmt_price(r['price'])} ₽ · {_esc(r.get('seller') or '?')} · "
+                f"<a href=\"https://funpay.com/lots/offer?id={r['offer_id']}\">#{r['offer_id']}</a>\n"
+                f"   ↳ {_esc(r['reason'])}"
+            )
+        if rep.get("rejected_cut"):
+            lines.append(f"<i>... и ещё {rep['rejected_cut']} отсеянных (в файле отчёта)</i>")
+
+    ch = rep.get("chosen")
+    if ch:
+        lines.append("\n<b>Выбранный конкурент:</b>")
+        qty = ""
+        if ch.get("qty") is not None:
+            qty = f" за {_fmt_price(ch['qty'])} звёзд ({_esc(ch.get('qty_src') or '')})"
+        link = ch.get("link") or "-"
+        lines.append(
+            f"• {_esc(ch.get('seller') or '?')} · {_fmt_price(ch.get('price'))} ₽{qty} · "
+            f"<a href=\"{link}\">{link}</a>"
+        )
+
+    d = rep.get("decision") or {}
+    act = d.get("action")
+    lines.append(f"\n<b>Решение:</b> {_DECISION_TEXT.get(act, '?')}")
+    lines.append(f"{_esc(d.get('reason') or '')}")
+    if act in ("dump", "restore"):
+        lines.append(
+            f"- Витрина: <b>{_fmt_price(cfg.get('showcase_price'))} → {_fmt_price(d.get('target_showcase'))}</b>\n"
+            f"- Форма: <b>{_fmt_price(d.get('current_edit'))} → {_fmt_price(d.get('target_edit'))}</b>"
+        )
+    lines.append(f"\n<i>Проверка только читает данные, цены не меняются.</i>")
+    return "\n".join(lines)
+
+
+def _check_to_json(rep: dict) -> str:
+    return json.dumps(rep, ensure_ascii=False, indent=1)
+
+
+def _check_report_txt(rep: dict) -> str:
+    """Плоский текст для TXT-файла."""
+    cfg = rep.get("params") or {}
+    kind = rep.get("kind")
+    kind_name = {"stars": "Telegram Stars", "steam": "Steam accounts"}.get(kind, "Category")
+    L = []
+    L.append(f"AutoDump check report - {kind_name} #{rep['subcat_id']}")
+    L.append(f"Time: {_ts_str(rep.get('ts', time.time()))}")
+    L.append("")
+    L.append("Conditional lot params:")
+    L.append(f"  description: {cfg.get('desc')}")
+    L.append(f"  showcase price: {cfg.get('showcase_price')}")
+    L.append(f"  edit-form price: {cfg.get('edit_price')}")
+    L.append(f"  min: {cfg.get('min_price')}  ceiling: {cfg.get('ceiling')}  step: {cfg.get('step')}")
+    for k in ("qty", "method", "deal_type", "region", "level_min", "level_max", "rent_days"):
+        if cfg.get(k) not in (None, "", []):
+            L.append(f"  {k}: {cfg.get(k)}")
+    for k in ("online_only", "auto_only"):
+        if cfg.get(k):
+            L.append(f"  {k}: true")
+    for k in ("keywords", "match_words"):
+        if cfg.get(k):
+            L.append(f"  {k}: {', '.join(cfg[k])}")
+    L.append("")
+    L.append(f"Offers found: {rep.get('found')}")
+    L.append(f"Passed filters: {rep.get('passed')}")
+    L.append(f"Rejected: {rep.get('found', 0) - rep.get('passed', 0)}")
+    L.append("")
+    L.append("Rejected offers (cheapest 25):")
+    for r in (rep.get("rejected") or []):
+        L.append(
+            f"  [{r.get('price')} rub] seller={r.get('seller')} offer=#{r.get('offer_id')} "
+            f"reason={r.get('reason')} desc={r.get('desc')}"
+        )
+    L.append("")
+    ch = rep.get("chosen") or {}
+    if ch:
+        L.append("Chosen competitor:")
+        L.append(f"  seller: {ch.get('seller')}")
+        L.append(f"  price (showcase): {ch.get('price')}")
+        if ch.get("qty") is not None:
+            L.append(f"  qty: {ch.get('qty')} stars (from {ch.get('qty_src')}), per star: {ch.get('per_star')}")
+        L.append(f"  link: {ch.get('link')}")
+        L.append(f"  desc: {ch.get('desc')}")
+        L.append("")
+    d = rep.get("decision") or {}
+    L.append(f"Decision: {d.get('action')}")
+    L.append(f"Reason: {d.get('reason')}")
+    if d.get("action") in ("dump", "restore"):
+        L.append(f"  target showcase price: {d.get('target_showcase')}")
+        L.append(f"  target edit-form value: {d.get('target_edit')}")
+        L.append(f"  commission ratio used: {d.get('ratio')}")
+    if rep.get("error"):
+        L.append(f"Error: {rep['error']}")
+    return "\n".join(L)
+
+
+def _run_check_safe(c: "Cardinal", user_id: int, cfg: dict) -> None:
+    """Запускает проверку в поток, шлет отчёт и файлы."""
+    chat_ids = []
+
+    def _worker_fn():
+        try:
+            rep = _run_check(c, cfg)
+        except Exception:
+            logger.error(f"[{_P}] проверка упала", exc_info=True)
+            _notify("❌ AutoDump: ошибка проверки, подробности в логе")
+            return
+        text = _check_report_text(rep)
+        # сохраняем отчёты в хранилище плагина
+        try:
+            os.makedirs(_DIR, exist_ok=True)
+            ts = time.strftime("%Y%m%d-%H%M%S")
+            unit = "stars" if rep["kind"] == "stars" else ("steam" if rep["kind"] == "steam" else "cat")
+            with open(f"{_DIR}/check-{unit}-{ts}.json", "w", encoding="utf-8") as f:
+                f.write(_check_to_json(rep))
+            with open(f"{_DIR}/check-{unit}-{ts}.txt", "w", encoding="utf-8") as f:
+                f.write(_check_report_txt(rep))
+        except OSError as e:
+            logger.warning(f"[{_P}] не сохранил отчёт: {e}")
+        if len(text) > 4096:
+            text = text[:4090] + "..."
+        _notify(text)
+
+    threading.Thread(target=_worker_fn, daemon=True, name="AutoDump-check").start()
+
+
 # Фоновый поток
 
 def _worker(c: "Cardinal") -> None:
@@ -1095,6 +1815,7 @@ def _menu_kb() -> K:
     )
     kb.add(B("🎯 Цели", callback_data=f"{_P}:tlist:0"),
            B("🔄 Цикл сейчас", callback_data=f"{_P}:run"))
+    kb.add(B("🩺 Проверка", callback_data=f"{_P}:chk:open"))
     kb.add(B("📈 Статистика", callback_data=f"{_P}:stats"),
            B("📊 Графики", callback_data=f"{_P}:chartsall:0"))
     kb.add(B("⚙️ Настройки", callback_data=f"{_P}:set"),
@@ -1342,6 +2063,89 @@ def _charts_kb(t: dict | None, offset: int = 0) -> K:
     else:
         _add_pager(kb, offset, len(items), f"{_P}:chartsall")
         kb.add(B("◀️ Назад", callback_data=f"{_P}:menu"))
+    return kb
+
+
+def _check_menu_text(chk: dict) -> str:
+    sid = chk.get("subcat_id")
+    kind = _subcat_kind(sid) if sid else ""
+    lines = [
+        "🩺 <b>Проверка цены (только чтение)</b>\n",
+        f"Подкатегория: <b>{'#' + str(sid) if sid else 'не выбрана'}</b>"
+        + (f" ({'Telegram Stars' if kind == 'stars' else 'Steam аккаунты' if kind == 'steam' else ''})" if kind in ("stars", "steam") else ""),
+        f"Описание: <code>{_esc(chk.get('desc') or 'не задано')[:100]}</code>",
+        f"Цена на витрине: <b>{_fmt_price(chk.get('showcase_price'))}</b>",
+        f"Цена в форме: <b>{_fmt_price(chk.get('edit_price'))}</b>",
+        f"Мин: <b>{_fmt_price(chk.get('min_price'))}</b> · Потолок: <b>{_fmt_price(chk.get('ceiling'))}</b> · Шаг: <b>{_fmt_price(chk.get('step'))}</b>",
+        "",
+        "<b>Фильтры конкурентов:</b>",
+        f"- Только онлайн: {'🟢' if chk.get('online_only') else '🔴'}",
+    ]
+    if kind == "stars":
+        lines.append(f"- Количество: {_fmt_price(chk.get('qty'))} звёзд")
+        lines.append(f"- Способ: {_esc(chk.get('method') or 'любой')}")
+    elif kind == "steam":
+        lines.append(f"- Тип сделки: {_esc(chk.get('deal_type') or 'любой')}")
+        lines.append(f"- Регион: {_esc(chk.get('region') or 'любой')}")
+        lmin, lmax = chk.get("level_min"), chk.get("level_max")
+        lines.append(
+            f"- Уровень: {_esc(str(int(lmin)) if lmin is not None else '?')}..{_esc(str(int(lmax)) if lmax is not None else '?')}"
+        )
+        if chk.get("rent_days") is not None:
+            lines.append(f"- Срок аренды: {_fmt_days(chk['rent_days'])}")
+        lines.append(f"- Только автовыдача: {'🟢' if chk.get('auto_only') else '🔴'}")
+    lines.append(f"- Стоп-слова ({len(chk.get('keywords') or [])}): {_esc(', '.join((chk.get('keywords') or [])[:6]) or '-')}")
+    lines.append(f"- Обязательные ({len(chk.get('match_words') or [])}): {_esc(', '.join((chk.get('match_words') or [])[:6]) or '-')}")
+    lines.append("\nЗадайте параметры и нажмите «▶️ Проверить». Реальные лоты и цены не меняются.")
+    return "\n".join(lines)
+
+
+def _check_menu_kb(chk: dict) -> K:
+    sid = chk.get("subcat_id") or 0
+    kind = _subcat_kind(sid) if sid else ""
+    kb = K(row_width=2)
+    kb.add(B("📂 Подкатегория", callback_data=f"{_P}:chk:subcat"))
+    kb.add(
+        B("📝 Описание", callback_data=f"{_P}:chk:set:desc"),
+        B("💴 Витрина", callback_data=f"{_P}:chk:set:showcase_price"),
+    )
+    kb.add(
+        B("✏️ Форма", callback_data=f"{_P}:chk:set:edit_price"),
+        B("🔒 Мин", callback_data=f"{_P}:chk:set:min_price"),
+    )
+    kb.add(
+        B("⬆️ Потолок", callback_data=f"{_P}:chk:set:ceiling"),
+        B("📏 Шаг", callback_data=f"{_P}:chk:set:step"),
+    )
+    kb.add(
+        B(f"🌐 Онлайн: {'🟢' if chk.get('online_only') else '🔴'}", callback_data=f"{_P}:chk:t:online_only"),
+        B(f"🚫 Стоп-слова ({len(chk.get('keywords') or [])})", callback_data=f"{_P}:chk:set:keywords"),
+    )
+    kb.add(
+        B(f"🔎 Обязат. ({len(chk.get('match_words') or [])})", callback_data=f"{_P}:chk:set:match_words"),
+        B("🧹 Сброс", callback_data=f"{_P}:chk:reset"),
+    )
+    if kind == "stars":
+        kb.add(
+            B(f"📦 Кол-во: {_fmt_price(chk.get('qty')) or '-'}", callback_data=f"{_P}:chk:set:qty"),
+            B("🔧 Способ", callback_data=f"{_P}:chk:method"),
+        )
+    elif kind == "steam":
+        kb.add(
+            B("🔧 Тип", callback_data=f"{_P}:chk:dealtype"),
+            B("🌍 Регион", callback_data=f"{_P}:chk:set:region"),
+        )
+        kb.add(B("📊 Уровень", callback_data=f"{_P}:chk:level"))
+        kb.add(
+            B("⏳ Срок", callback_data=f"{_P}:chk:rent"),
+            B(f"🤖 Авто: {'🟢' if chk.get('auto_only') else '🔴'}", callback_data=f"{_P}:chk:t:auto_only"),
+        )
+    ready = bool(chk.get("subcat_id") and chk.get("edit_price"))
+    ready_mark = "✅" if ready else "⚠️"
+    kb.row(
+        B(f"{ready_mark} ▶️ Проверить", callback_data=f"{_P}:chk:run"),
+    )
+    kb.row(B("◀️ В меню", callback_data=f"{_P}:menu"))
     return kb
 
 
@@ -1634,6 +2438,100 @@ def _dispatch(call: CallbackQuery) -> None:
         bot.answer_callback_query(call.id)
         return
 
+    # ─── Проверка (🩺) ───────────────────────────────
+    if action == "chk" and len(parts) >= 3:
+        sub = parts[2]
+        chk = _check_get(user_id)
+        if sub == "open":
+            _edit_msg(chat_id, msg_id, _check_menu_text(chk), _check_menu_kb(chk))
+            bot.answer_callback_query(call.id)
+            return
+        if sub == "reset":
+            _checks.pop(user_id, None)
+            _edit_msg(chat_id, msg_id, _check_menu_text(_check_get(user_id)), _check_menu_kb(_check_get(user_id)))
+            bot.answer_callback_query(call.id, "Сброшено")
+            return
+        if sub == "subcat":
+            _ask(
+                chat_id, user_id, _chk_state(user_id, "subcat"),
+                "Пришлите ID подкатегории или ссылку "
+                "(например https://funpay.com/lots/89/ - Steam аккаунты, 2418 - Telegram Stars):",
+                {"menu_msg": msg_id},
+            )
+            bot.answer_callback_query(call.id)
+            return
+        if sub == "set" and len(parts) >= 4:
+            key = parts[3]
+            prompts = {
+                "desc": "Опишите условный лот (название, ключевые характеристики):",
+                "showcase_price": "Текущая цена на витрине (например 190.5):",
+                "edit_price": "Цена в форме редактирования лота (без комиссии, например 172.2):",
+                "min_price": "Минимальная цена (ниже неё плагин не опустит):",
+                "ceiling": "Потолок - цена возврата при росте рынка:",
+                "step": "Шаг демпинга (например 1):",
+                "qty": "Количество звёзд в условном лоте (например 50):",
+                "region": "Регион (например Турция, Россия, Украина):",
+                "keywords": "Стоп-сла для конкурентов через запятую:",
+                "match_words": "Обязательные слова в описании конкурентов через запятую:",
+            }
+            if key in prompts:
+                _ask(chat_id, user_id, _chk_state(user_id, key), prompts[key], {"menu_msg": msg_id, "key": key})
+                bot.answer_callback_query(call.id)
+            else:
+                bot.answer_callback_query(call.id, "Неизвестный параметр", show_alert=True)
+            return
+        if sub == "t" and len(parts) >= 4:
+            key = parts[3]
+            if key in ("online_only", "auto_only"):
+                chk[key] = not chk.get(key, False)
+                _edit_msg(chat_id, msg_id, _check_menu_text(chk), _check_menu_kb(chk))
+            bot.answer_callback_query(call.id)
+            return
+        if sub == "method":
+            kb = K(row_width=2)
+            for m in ("По username", "Подарком", "С заходом на аккаунт"):
+                kb.add(B(m, callback_data=f"{_P}:chk:pickm:{m}"))
+            _edit_msg(chat_id, msg_id, "Способ получения:", kb)
+            bot.answer_callback_query(call.id)
+            return
+        if sub == "pickm" and len(parts) >= 4:
+            chk["method"] = parts[3]
+            _edit_msg(chat_id, msg_id, _check_menu_text(chk), _check_menu_kb(chk))
+            bot.answer_callback_query(call.id, "Способ задан")
+            return
+        if sub == "dealtype":
+            kb = K(row_width=2)
+            for t in ("Продажа", "Аренда"):
+                kb.add(B(t, callback_data=f"{_P}:chk:pickd:{t}"))
+            _edit_msg(chat_id, msg_id, "Тип сделки:", kb)
+            bot.answer_callback_query(call.id)
+            return
+        if sub == "pickd" and len(parts) >= 4:
+            chk["deal_type"] = parts[3]
+            _edit_msg(chat_id, msg_id, _check_menu_text(chk), _check_menu_kb(chk))
+            bot.answer_callback_query(call.id, "Тип задан")
+            return
+        if sub == "level":
+            _ask(
+                chat_id, user_id, _chk_state(user_id, "level"),
+                "Уровень аккаунта в формате «от-до» (например 10-30) или «-» для сброса:",
+                {"menu_msg": msg_id},
+            )
+            bot.answer_callback_query(call.id)
+            return
+        if sub == "rent":
+            _ask(
+                chat_id, user_id, _chk_state(user_id, "rent"),
+                "Срок аренды (например «1 день», «3 часа», «7 дней») или «-» для сброса:",
+                {"menu_msg": msg_id},
+            )
+            bot.answer_callback_query(call.id)
+            return
+        if sub == "run":
+            bot.answer_callback_query(call.id, "Проверяю...")
+            _run_check_safe(_cardinal, user_id, chk)
+            return
+
     bot.answer_callback_query(call.id)
 
 
@@ -1898,6 +2796,102 @@ def _on_input(m: Message) -> None:
                              reply_markup=K().add(B("◀️ К цели", callback_data=f"{_P}:topen:{t['id']}")))
         return
 
+    # ─── ввод параметров проверки (🩺) ─────────────────────────
+    if state.startswith(f"{_P}:chk:"):
+        key = state.split(":", 2)[-1]
+        chk = _check_get(user_id)
+        _clear_state(chat_id, user_id)
+        back_kb = K().add(B("🩺 К проверке", callback_data=f"{_P}:chk:open"))
+
+        def _chk_render(chat_id_: int, menu_msg_: Any, chk_: dict) -> None:
+            if menu_msg_:
+                _edit_msg(chat_id_, menu_msg_, _check_menu_text(chk_), _check_menu_kb(chk_))
+            else:
+                _cardinal.telegram.bot.send_message(
+                    chat_id_, _check_menu_text(chk_),
+                    reply_markup=_check_menu_kb(chk_),
+                    parse_mode="HTML", disable_web_page_preview=True,
+                )
+
+        if key == "subcat":
+            m_id = re.search(r"/lots/(\d+)", text)
+            subcat_id = int(m_id.group(1)) if m_id else None
+            if subcat_id is None:
+                nums = _parse_int_list(text)
+                subcat_id = nums[0] if nums else None
+            if not subcat_id:
+                bot.send_message(chat_id, "Не разобрал ID. Пример: 89 или https://funpay.com/lots/2418/",
+                                 reply_markup=back_kb)
+                return
+            chk["subcat_id"] = subcat_id
+            if subcat_id in (89, 2418) and not chk.get("desc"):
+                chk["desc"] = "Условный лот"
+            _chk_render(chat_id, menu_msg, chk)
+            return
+
+        if key == "level":
+            if text in ("-", "—", "сброс", ""):
+                chk["level_min"] = None
+                chk["level_max"] = None
+            else:
+                nums = [float(n) for n in re.findall(r"\d+(?:\.\d+)?", text)]
+                if len(nums) >= 2:
+                    chk["level_min"], chk["level_max"] = min(nums[:2]), max(nums[:2])
+                elif len(nums) == 1:
+                    chk["level_min"] = chk["level_max"] = nums[0]
+                else:
+                    bot.send_message(chat_id, "Формат «от-до», например 10-30", reply_markup=back_kb)
+                    return
+            _chk_render(chat_id, menu_msg, chk)
+            return
+
+        if key == "rent":
+            if text in ("-", "—", "сброс", ""):
+                chk["rent_days"] = None
+            else:
+                days = _parse_rent_days(text)
+                if days is None:
+                    bot.send_message(chat_id, "Не разобрал срок. Пример: «1 день», «3 часа», «7 дней»",
+                                     reply_markup=back_kb)
+                    return
+                chk["rent_days"] = days
+            _chk_render(chat_id, menu_msg, chk)
+            return
+
+        if key in ("keywords", "match_words"):
+            if text in ("-", "—", "сброс", ""):
+                chk[key] = []
+            else:
+                chk[key] = _parse_str_list(text)
+            _chk_render(chat_id, menu_msg, chk)
+            return
+
+        if key == "desc":
+            chk["desc"] = text[:200]
+            _chk_render(chat_id, menu_msg, chk)
+            return
+
+        if key == "region":
+            chk["region"] = "" if text in ("-", "—", "сброс", "") else text[:60]
+            _chk_render(chat_id, menu_msg, chk)
+            return
+
+        v = _parse_num_loose(text)
+        if key in ("showcase_price", "edit_price", "min_price", "ceiling"):
+            chk[key] = None if v is None or v <= 0 else _round_price(v)
+        elif key == "step":
+            chk["step"] = 1.0 if v is None or v < 0 else _round_price(v)
+        elif key == "qty":
+            if v is None or v <= 0:
+                chk["qty"] = None
+            else:
+                chk["qty"] = int(v) if abs(v - int(v)) < 1e-6 else _round_price(v)
+        else:
+            bot.send_message(chat_id, "Неизвестный параметр", reply_markup=back_kb)
+            return
+        _chk_render(chat_id, menu_msg, chk)
+        return
+
 
 # Регистрация в Cardinal
 
@@ -1949,6 +2943,7 @@ def init_commands(cardinal: "Cardinal", *_):
             logger.error(f"[{_P}] input", exc_info=True)
 
     tg.msg_handler(open_menu, commands=["autodump"])
+    tg.msg_handler(cmd_diag, commands=["admp_diag"])
     cardinal.add_telegram_commands(
         UUID, [("autodump", "меню демпинга цен AutoDump", True)]
     )
@@ -1967,6 +2962,55 @@ def init_commands(cardinal: "Cardinal", *_):
         .startswith(f"{_P}:"),
     )
     logger.info(f"[{_P}] v{VERSION} инициализирован")
+
+
+def _diag_run(c: "Cardinal") -> None:
+    """Замеряет каждый шаг цикла по всем целям и шлет отчет в Telegram."""
+    lines = ["🛠 <b>Диагностика AutoDump</b>"]
+
+    def timed(label: str, fn) -> None:
+        t0 = time.time()
+        try:
+            res = fn()
+            lines.append(f"✅ {label}: {time.time() - t0:.1f} с · {res}")
+        except Exception as ex:
+            lines.append(f"❌ {label}: {time.time() - t0:.1f} с · {type(ex).__name__}: {str(ex)[:120]}")
+
+    with _lock:
+        targets = json.loads(json.dumps(SETTINGS.get("targets") or []))
+    lines.append(f"Целей: {len(targets)}")
+    for t in targets:
+        if not isinstance(t, dict):
+            continue
+        tid = str(t.get("id") or "?")
+        lines.append(f"— цель #{tid} ({t.get('type')}) активна={t.get('active', True)} мин={t.get('min_price')}")
+
+        if t.get("type") == "category":
+            sid = int(t.get("subcat_id") or 0)
+            if not sid:
+                continue
+            timed(f"  лоты категории {sid}", lambda: f"{len(_lots_in_subcat_fresh(c, sid))} шт")
+            timed(f"  витрина {sid}", lambda: f"{len(_fetch_competitors(c, sid, use_cache=False) or [])} шт")
+        else:
+            for lid in [int(x) for x in (t.get("lot_ids") or [])]:
+                timed(f"  поля лота {lid}", lambda: (
+                    lambda f: f"цена={getattr(f, 'price', None)} active={getattr(f, 'active', None)}"
+                )(c.account.get_lot_fields(lid)))
+                batches = _collect_target_batches(c, t)
+                for sc_id, lots in batches:
+                    timed(f"  лоты категории {sc_id}", lambda: f"{len(lots)} шт")
+                    timed(f"  витрина {sc_id}", lambda: f"{len(_fetch_competitors(c, sc_id, use_cache=False) or [])} шт")
+
+    lines.append(f"Кулдаун: {max(0, int(_cooldown_until - time.time()))} с")
+    lines.append(f"Лимит/час использован: {_changes_last_hour()}")
+    _notify("\n".join(lines)[:4000])
+
+
+def cmd_diag(m: Message):
+    if not _auth(m.from_user):
+        return
+    threading.Thread(target=_diag_run, args=(_cardinal,), daemon=True, name="AutoDump-diag").start()
+    _cardinal.telegram.bot.reply_to(m, "Замеряю, это займет до минуты...")
 
 
 def on_post_start(c: "Cardinal", *_):
